@@ -1,0 +1,25 @@
+# Secrets — NEVER commit
+.env
+
+# Institutional data + run artifacts
+output/
+*.log
+*.csv
+
+# Cached WSDLs
+*.wsdl
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.Python
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

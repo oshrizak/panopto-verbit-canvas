@@ -1,0 +1,8 @@
+requests>=2.31
+pymysql>=1.1
+zeep>=4.2
+python-dotenv>=1.0
+
+# Only needed for provisioner.py (bulk folder pre-creation). After installing:
+#   python -m playwright install chromium
+playwright>=1.40
