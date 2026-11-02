@@ -1,142 +1,190 @@
-# Panopto + Verbit caption enablement for Canvas
+# panopto-verbit-canvas
 
-Automation that makes sure a caption provider (built for **Verbit**, works with
-any Panopto caption provider) is enabled across your Panopto content tied to
-**Canvas** — with an optional pass that pre-provisions the Panopto folders
-themselves. Built by a CSU campus for the CSU accessibility (ATI / Title II)
-effort and shared for other institutions on the same Canvas + Panopto stack.
+Nightly automation that keeps every current-term Canvas course wired up for
+accessibility in Panopto. Built at CSU East Bay; written so any campus running
+**Canvas + Panopto + Verbit** can deploy it with a filled-in `.env` and no code
+changes.
 
-It does three things, each a separate tool you can run independently:
+* **Panopto course folders** exist for every course that has an instructor
+* **Captions**: course and "My Recordings" folders default to your Verbit
+  caption provider (e.g. Verbit Captivate)
+* **Audio description** (optional): folders default to your AD provider
+  (e.g. AI-Extended AD), with a per-video safety-net sweep
+* **Canvas**: the Panopto course-nav tab is enabled where it was hidden
+* **Course copies**: empty folders of copied courses get the source course's
+  videos (safety net for Panopto's native Course Copy)
+* **Zoom** (optional): the Panopto group the Zoom integration imports for is
+  kept in step with current-term faculty
 
-1. **`pipeline.py`** (the daily job) — for every current-term Canvas course:
-   enables the Panopto course-nav tool where it's hidden, finds the provisioned
-   Panopto course folder, and sets your target caption provider (Verbit) on it —
-   plus each instructor's personal "My Recordings" folder. Idempotent,
-   rate-limited, resumable, logged.
-2. **`provisioner.py`** (one-time backfill) — for courses that have no Panopto
-   folder yet, runs the Canvas LTI launch *as the instructor* (headless browser)
-   to create the folder, then sets Verbit. Optional; only needed if you want
-   folders to exist before an instructor first uses Panopto.
-3. **`verify.py`** (audit) — read-only report of which courses have a folder and
-   whether it's on Verbit. Writes `output/verification.csv`.
+Runs unattended from Task Scheduler (`run_pipeline.ps1`) or cron
+(`run_pipeline.sh`). Every write-capable script is **dry-run by default** and
+requires `--apply`.
 
-## Why it's built the way it is (findings other schools will hit)
+---
 
-- **Provisioning is LMS-only.** Panopto restricts folder provisioning to the LMS
-  integration, so a Panopto course folder can only be created by a real LTI
-  launch. The provisioner reproduces that with Canvas "Act as User" + a headless
-  browser (Playwright). LTI 1.3's OIDC/JWT launch only completes in a real
-  browser, not a plain HTTP call.
-- **Folders are linked by external *context*, not ExternalId.** LMS-provisioned
-  folders store the Canvas link as `<provider>\<canvas_course_id>` (e.g.
-  `canvasprod\12345`). Look them up with `GetAllFoldersWithExternalContextByExternalId`,
-  which requires Panopto SOAP **API v4.6** (not 4.2). Pass the id array as an
-  explicit `ArrayOfstring` or zeep sends only the first id.
-- **Two Panopto auth modes.** REST uses an OAuth2 bearer (password grant). SOAP
-  rejects bearer tokens — it authenticates with the legacy `AuthenticationInfo`
-  (UserKey + Password); the WSDL must be fetched anonymously.
-- **Personal folders aren't searchable.** Every user's "My Recordings" folder is
-  named `<prefix><login_id>` (your SSO provider prefix) under a single "Users"
-  parent — enumerate that parent and match by `login_id`.
-- **Rate limit: 5 req/sec** on Panopto REST. The client self-throttles under it
-  and retries 429s + transient drops. Large SOAP responses can trip Python's
-  100-header cap, so the client raises `http.client._MAXHEADERS`.
-- **Caption ordering for *existing* videos is admin-side.** There's no public API
-  to order captions from a provider; folder settings only affect *new* content.
-  `--count-sessions` produces a `backfill_worklist.csv` to hand to Panopto.
-
-## Requirements
-
-- Python 3.10+
-- A Panopto **admin service account** with a local (non-SSO) password, and a
-  Panopto OAuth2 API client ("User Based Server Application").
-- A Canvas API token. For `provisioner.py`, the token needs the **"Users - act
-  as"** permission.
-- Read access to your Panopto→Canvas provisioning database (the `prov_*` tables).
-  Adjust `db_source.py` if your schema differs.
-- For `provisioner.py`: `pip install playwright && python -m playwright install chromium`
+## Quick start (new campus)
 
 ```bash
+git clone https://github.com/oshrizak/panopto-verbit-canvas.git
+cd panopto-verbit-canvas
+python -m venv .venv && . .venv/bin/activate     # Windows: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-cp .env.example .env      # then fill in every value
-python discover.py        # prints the tenant-specific ids to paste into .env
-python preflight.py       # verifies DB + Canvas + Panopto connectivity
+python -m playwright install chromium            # provisioner + folder_defaults
+cp .env.example .env                             # fill in credentials (SETUP.md walks through it)
+python discover.py                               # prints the tenant-specific ids for .env
+python audit.py providers                        # caption provider GUIDs -> VERBIT_PROVIDER_ID etc.
+python ad_sweep.py --list-providers              # AD provider instance id (optional)
+python preflight.py                              # DB-or-Canvas / Canvas / Panopto must all PASS
+python main.py --dry-run --limit 25              # see what WOULD change
+python main.py --apply                           # go
 ```
 
-**New to this? Follow [SETUP.md](SETUP.md)** — a step-by-step guide (creating the
-Panopto API client + service account, the Canvas token, DB access, and getting
-every value) written for someone who hasn't used these APIs before.
+`SETUP.md` is the step-by-step version; `DEPLOY-windows-server.md` covers the
+unattended server install.
 
-### Finding your tenant's values
+### Where the course list comes from
 
-First set your *credentials* in `.env` (Panopto server + OAuth client + service
-account, Canvas URL + token, DB), then run **`python discover.py`** — it prints
-the exact values to copy into `.env`:
+| `COURSE_SOURCE` | Needs | Notes |
+|---|---|---|
+| `canvas` (default) | a Canvas admin token | Terms, courses and teachers from the Canvas REST API. Login ids are resolved once per teacher and cached in `output/state/canvas_users.json`. Nothing else to set up. |
+| `db` | read access to a MariaDB/MySQL provisioning DB with `prov_courses`, `prov_terms`, `prov_enrollments`, `prov_users`, `prov_sections` | Faster on very large tenants. CSU East Bay runs this way. |
 
-- **`VERBIT_PROVIDER_ID`** and **`REPLACEABLE_PROVIDER_IDS`** — from the printed
-  caption-provider list (your Verbit id, and the "Automatic Machine Captions" id).
-- **`PANOPTO_LTI_TOOL_ID`** — the printed Canvas Panopto tool id.
-- **`PANOPTO_USERS_FOLDER_ID` / `PANOPTO_PERSONAL_FOLDER_PREFIX`** — printed if
-  detectable, else follow the manual note it prints.
-- **`PANOPTO_CANVAS_PROVIDER`** — System → Identity Providers (often `canvasprod`).
+Both return the same course objects; every script reads them through
+`course_source.py`, so the choice is a one-line `.env` change.
 
-## Usage
+"Current term" is self-advancing: every term whose end date is today or
+later. With the Canvas source, terms that have **no** end date (Canvas's
+"Default Term" and other open-ended sandbox terms) are skipped unless you list
+them in `CANVAS_TERM_IDS`.
 
-```bash
-python preflight.py                        # connectivity check
-python main.py --dry-run                   # report what WOULD change (no writes)
-python main.py --apply                     # enable tabs + set Verbit on existing folders
-python main.py --dry-run --count-sessions  # size existing-video backfill
+---
 
-# Optional one-time folder pre-creation (needs Playwright + Act-as permission):
-python provisioner.py --course <id> --headed   # validate one course, visibly
-python provisioner.py                          # all unprovisioned courses (parallel)
+## Nightly pipeline
 
-python verify.py                           # read-only audit -> output/verification.csv
-```
+`run_pipeline.ps1` / `run_pipeline.sh` run these in order. All steps append to
+a **single** log per run, `output/logs/nightly_<timestamp>.log`, with a banner
+between steps. (The runner sets `PIPELINE_LOG_FILE`; run a script by hand
+without that variable and it falls back to its own timestamped file.)
 
-Run `main.py --apply` nightly (see `run_pipeline.ps1` + Windows Task Scheduler,
-or cron). It's idempotent and caches which tabs are already enabled, so repeat
-runs are fast.
+| # | Step | What it does | Needs |
+|---|------|--------------|-------|
+| 1 | `main.py --apply` | Canvas Panopto nav tab; sets the caption provider on course + personal folders; course-copy reconciliation | always runs |
+| 2 | `provisioner.py` | Creates Panopto folders for unprovisioned courses via a Canvas LTI launch; sets captions on new folders | `PANOPTO_LTI_TOOL_ID`, Playwright |
+| 3 | `folder_defaults.py --apply` | Folder defaults: AD provider; Meeting Import = only if the meeting host enabled it | `VERBIT_AD_PROVIDER_INSTANCE_ID`, Playwright |
+| 4 | `ad_sweep.py --apply` | Requests AD on any eligible video the folder default missed | `VERBIT_AD_PROVIDER_INSTANCE_ID` |
+| 5 | `zoom_group_sync.py --apply` | Current-term teachers of record → the Panopto group the Zoom integration imports for | `ZOOM_FACULTY_SYNC=true` |
 
-## Safety
+Steps 3–5 are optional. When their `.env` values are blank or disabled the
+script logs "disabled" and exits 0, so the runner needs no edits per campus.
 
-- **Accessibility-safe caption policy.** A folder is only changed if it has no
-  provider or is on basic Automatic Machine Captions. Folders on human-caption /
-  accommodation providers are **never overwritten**.
-- **Dry-run makes no writes.** Only `--apply` changes anything; caches persist
-  only in apply mode.
-- **Rate-limited and resilient** so unattended runs don't fail or exceed the API.
+### Why provisioning takes two steps
 
-## Companion admin step
+Panopto only creates a course folder from a real LTI launch, so `provisioner.py`
+launches the tool through Canvas **acting as an instructor**. Canvas refuses
+`as_user_id` when the target's permissions are not a subset of the caller's, so
+instructors who are themselves admins/designers return **403**.
 
-Ask Panopto to enable the **site-wide "default new folders to <your provider>"**
-setting. Then every *future* folder inherits Verbit automatically, and this tool
-just covers folders that already exist — the two together give full coverage.
+`provisioner.py` handles both cases automatically:
 
-## Files
+1. It tries **every** teacher on a course in turn; a 403 on one instructor no
+   longer condemns the course.
+2. If *all* instructors refuse, it falls back to launching as the **token
+   owner** (a root admin), which needs no masquerade at all. Disable with
+   `--no-self-fallback`.
 
-```
-main.py            CLI for the daily pipeline (--dry-run / --apply / --count-sessions)
-pipeline.py        orchestration: tabs + course/personal folder Verbit, CSV output
-provisioner.py     one-time bulk folder provisioning via Act-as + headless browser
-verify.py          read-only audit of folder + Verbit coverage
-discover.py        prints your tenant-specific ids for .env (run during setup)
-db_source.py       course/instructor query from the prov_* provisioning DB
-canvas_client.py   Canvas Tabs API
-panopto_client.py  Panopto REST (OAuth2) + SOAP (v4.6 external-context lookups)
-config.py          env loader        logsetup.py  logging        state.py  tab cache
-preflight.py       connectivity check
-run_pipeline.ps1   scheduled-run wrapper (Windows)
-.env.example       config template (copy to .env — never commit .env)
-```
+### Why audio description takes two steps
 
-## Security
+Panopto's REST API exposes the folder **caption** provider but **not** the
+audio-description default (only `/accessibility/bulk/{preview,schedule}` and
+the caption field exist). So:
 
-`.env` (real credentials), `output/` (institutional data + logs), and the
-virtualenv are git-ignored. Never commit `.env`. No secrets are stored in code —
-everything sensitive is read from environment variables.
+* `folder_defaults.py` drives the folder Settings page the way the UI does (an
+  ASP.NET `__doPostBack` on `ADProviderDropDown`), authenticated by bridging the
+  OAuth token to a web session via `/api/v1/auth/legacyLogin`. This is an
+  **unsupported internal endpoint** and can break if Panopto changes the UI.
+* `ad_sweep.py` is the safety net: it uses the **supported** bulk accessibility
+  API to request AD per video on anything eligible. If step 3 ever breaks, AD
+  coverage continues here (up to a day's lag instead of instant).
+
+Both are idempotent. `ad_sweep.py` also keeps an attempt ledger
+(`output/state/ad_sweep_attempts.json`) so a video the provider keeps rejecting
+(audio-only Zoom imports, for example) is not re-ordered every night: at most
+`AD_SWEEP_MAX_ATTEMPTS` orders, never sooner than `AD_SWEEP_RETRY_DAYS` apart,
+and never for sessions shorter than `AD_SWEEP_MIN_SECONDS`.
+
+### Caption policy
+
+A folder's caption provider is changed **only** if it has no provider yet or is
+on one of `REPLACEABLE_PROVIDER_IDS` (typically Panopto's "Automatic Machine
+Captions" and any retired Verbit tier). Folders on human-caption, AST or
+accommodation providers are left untouched. `python audit.py providers` shows
+how each provider on your site will be treated (TARGET / replaceable /
+PROTECTED).
+
+---
+
+## Operational tools (run manually)
+
+| Command | Purpose |
+|---------|---------|
+| `discover.py` | Prints the tenant-specific `.env` values (providers, LTI tool id, Users folder, Canvas terms) |
+| `audit.py coverage` | Funnel: courses → teachers → folders → gaps. Writes `output/coverage.csv` |
+| `audit.py coverage --captions` | ...also reads each folder's caption provider (slower) |
+| `audit.py skipped` | Courses that have a teacher but still no Panopto folder |
+| `audit.py providers` | Caption provider GUIDs/names + how the pipeline treats each |
+| `ad_sweep.py --list-providers` | Audio-description providers + `ProviderInstanceId` for `.env` |
+| `ad_sweep.py --course <id>` | Preview/request AD for one course on demand (`--apply`) |
+| `ad_sweep.py --sessions <guid,guid>` | AD for specific videos |
+| `main.py --history --apply` | One-time course-copy backfill over past-term courses |
+| `preflight.py` | Connectivity check (course source, Canvas, Panopto) |
+
+### Canvas token requirements
+
+The `CANVAS_API_TOKEN` owner needs **root account admin**. `provisioner.py`
+additionally needs **"Users - act as"**; without it provisioning falls back to
+launching as the token owner for every course.
+
+---
+
+## Caching
+
+Slow checks are cached under `output/state/` so repeat runs stay fast. Only
+`--apply` runs write the pipeline caches, so dry runs remain side-effect free.
+
+| Cache | Skips |
+|-------|-------|
+| `enabled_tabs.json` | Canvas nav-tab check for courses already enabled |
+| `coursecopy_done.json` | Course-copy reconciliation for settled courses |
+| `ad_default_done.json` | Settings page load for folders whose AD + meeting-import defaults are confirmed |
+| `ad_sweep_attempts.json` | AD orders already placed (the attempt ledger) |
+| `zoom_faculty_sync.json` | login → Panopto user GUID lookups for the Zoom group |
+| `canvas_users.json` | login id / email per teacher (Canvas course source) |
+
+The AD cache matters most: Panopto exposes no API to *read* a folder's AD
+default, so verifying one costs a browser page load. Keys include the provider
+instance id, so changing `VERBIT_AD_PROVIDER_INSTANCE_ID` invalidates it
+automatically. Force a full re-check with `folder_defaults.py --apply --no-cache`.
+
+### Meeting Import
+
+`folder_defaults.py` sets Meeting Import to **"Import meetings only if the
+meeting host has import enabled"** (Panopto's own default). The permissive
+option pulls *every* recorded meeting into the course folder regardless of host
+intent, which sweeps in office hours, advising and exam reviews: a privacy
+problem that outweighs the captioning benefit. Faculty who want a Zoom recording
+captioned enable import on that meeting; it then inherits the folder's caption
+and AD defaults automatically. Set `FOLDER_DEFAULTS_MEETING_IMPORT=false` (or
+`--no-meeting-import`) to leave the setting alone.
+
+---
+
+## Sharing with other campuses
+
+Everything campus-specific lives in `.env` (gitignored). The repo ships no
+provider GUIDs, folder ids, account names or hostnames, so a fork or clone is
+safe to publish and `git pull` never touches your configuration. See
+`CHANGELOG.md` for what changed between releases.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See `LICENSE`.

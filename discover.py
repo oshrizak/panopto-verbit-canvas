@@ -6,9 +6,13 @@ Run this AFTER you've set the *credentials* in .env:
 
 It then prints the remaining values to copy back into .env:
     VERBIT_PROVIDER_ID, REPLACEABLE_PROVIDER_IDS, PANOPTO_LTI_TOOL_ID,
-    PANOPTO_USERS_FOLDER_ID, PANOPTO_PERSONAL_FOLDER_PREFIX, PANOPTO_CANVAS_PROVIDER
+    PANOPTO_USERS_FOLDER_ID, PANOPTO_PERSONAL_FOLDER_PREFIX, PANOPTO_CANVAS_PROVIDER,
+    CANVAS_ACCOUNT_ID / CANVAS_TERM_IDS (Canvas course source)
 
     python discover.py
+
+For audio-description provider ids run `python ad_sweep.py --list-providers`
+(they only appear in the bulk accessibility preview, which needs a session).
 """
 import requests
 
@@ -25,8 +29,11 @@ def main():
     print("\n" + "=" * 70)
     print("CAPTION PROVIDERS  ->  VERBIT_PROVIDER_ID + REPLACEABLE_PROVIDER_IDS")
     print("=" * 70)
-    print("Copy the Id of your Verbit provider into VERBIT_PROVIDER_ID.")
-    print("Copy the Id of 'Automatic Machine Captions' into REPLACEABLE_PROVIDER_IDS.\n")
+    print("Copy the Id of the caption provider every folder should default to")
+    print("(e.g. 'Automatic Captions (Verbit Captivate)') into VERBIT_PROVIDER_ID.")
+    print("Copy the Ids that are SAFE to overwrite (e.g. 'Automatic Machine Captions',")
+    print("a retired Verbit tier) into REPLACEABLE_PROVIDER_IDS. Never list human /")
+    print("accommodation providers there: the pipeline leaves them untouched.\n")
     for p in pan.list_caption_providers():
         onoff = "ENABLED " if p.get("Enabled") else "disabled"
         print(f"  [{onoff}] {p.get('DisplayName')}")
@@ -86,10 +93,29 @@ def main():
         print("  your SSO membership provider (e.g. 'adfs" + BACKSLASH + "').")
 
     print("\n" + "=" * 70)
+    print("CANVAS COURSE SOURCE  ->  CANVAS_ACCOUNT_ID / CANVAS_TERM_IDS")
+    print("=" * 70)
+    try:
+        from canvas_client import CanvasClient
+        import canvas_source
+        cc = CanvasClient()
+        me = cc.get_json("/api/v1/accounts/self")
+        print(f"  Root account: {me.get('name')}  ->  CANVAS_ACCOUNT_ID={me.get('id')}"
+              f"  (or leave 'self')")
+        print("  Terms with an end date today or later (auto-selected when "
+              "CANVAS_TERM_IDS is blank):")
+        for k, t in canvas_source.terms_in_scope(cc, "current").items():
+            print(f"    {k:>8}  {t.get('name')}  (ends {str(t.get('end_at') or '')[:10]})")
+        print("  Terms with NO end date are skipped unless listed in CANVAS_TERM_IDS.")
+    except Exception as e:  # noqa: BLE001
+        print(f"  Couldn't read Canvas terms: {e}")
+
+    print("\n" + "=" * 70)
     print("PANOPTO_CANVAS_PROVIDER")
     print("=" * 70)
     print("  In Panopto: System > Identity Providers > your Canvas provider's")
-    print("  'Instance Name' (commonly 'canvasprod').\n")
+    print("  'Instance Name' (commonly 'canvasprod').")
+    print("  Then: python audit.py providers   and   python ad_sweep.py --list-providers\n")
 
 
 if __name__ == "__main__":

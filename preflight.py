@@ -5,7 +5,8 @@ Run this BEFORE the real pipeline to verify each credential set independently:
     python preflight.py
 
 It never writes anything. Each check reports PASS / FAIL / SKIP on its own, so
-you can validate DB + Canvas now and Panopto once the service account exists.
+you can validate the course source + Canvas now and Panopto once the
+service account exists.
 """
 import sys
 
@@ -17,25 +18,39 @@ def _bad(msg):  print(f"  \033[91mFAIL\033[0m  {msg}")
 def _skip(msg): print(f"  \033[93mSKIP\033[0m  {msg}")
 
 
-def check_db():
-    print("MariaDB (course source)")
-    if not config.DB_NAME:
-        return _skip("DB_NAME not set")
+def check_source():
+    print(f"Course source ({config.COURSE_SOURCE})")
+    if config.COURSE_SOURCE == "db":
+        if not config.DB_NAME:
+            return _skip("DB_NAME not set")
+        try:
+            import db_source
+            conn = db_source.connect()
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) AS n FROM prov_courses c JOIN prov_terms tm "
+                    "ON c.term_id = tm.term_id "
+                    "WHERE CAST(tm.end_date AS DATE) >= CURDATE() AND c.status <> 'deleted'")
+                n = cur.fetchone()["n"]
+            conn.close()
+            _ok(f"connected; {n} current-term, non-deleted courses in scope")
+        except Exception as e:  # noqa: BLE001
+            _bad(f"{type(e).__name__}: {e}")
+        return
+    if config.COURSE_SOURCE != "canvas":
+        return _bad(f"COURSE_SOURCE must be 'canvas' or 'db', not {config.COURSE_SOURCE!r}")
+    if not config.CANVAS_API_TOKEN:
+        return _skip("CANVAS_API_TOKEN not set")
     try:
-        import pymysql
-        conn = pymysql.connect(
-            host=config.DB_HOST, port=config.DB_PORT, user=config.DB_USER,
-            password=config.DB_PASSWORD, database=config.DB_NAME, connect_timeout=10,
-        )
-        with conn.cursor() as cur:
-            cur.execute("SET SESSION group_concat_max_len = 100000")
-            cur.execute(
-                "SELECT COUNT(*) FROM prov_courses c JOIN prov_terms tm "
-                "ON c.term_id = tm.term_id "
-                "WHERE CAST(tm.end_date AS DATE) >= CURDATE() AND c.status <> 'deleted'")
-            n = cur.fetchone()[0]
-        conn.close()
-        _ok(f"connected; {n} current-term, non-deleted courses in scope")
+        import canvas_source
+        from canvas_client import CanvasClient
+        terms = canvas_source.terms_in_scope(CanvasClient(), "current")
+        if not terms:
+            _bad("no current terms found under the root account (terms need an end "
+                 "date, or set CANVAS_TERM_IDS)")
+        else:
+            _ok(f"{len(terms)} current term(s): "
+                + ", ".join(t.get("name") or k for k, t in terms.items()))
     except Exception as e:  # noqa: BLE001
         _bad(f"{type(e).__name__}: {e}")
 
@@ -90,7 +105,7 @@ def check_panopto():
 
 def main():
     print(f"Preflight - Panopto/Verbit pipeline\n{'=' * 40}")
-    check_db()
+    check_source()
     check_canvas()
     check_panopto()
     print("=" * 40)

@@ -1,13 +1,12 @@
 """Panopto client.
 
-Validated against a Panopto Cloud tenant with the Canvas LTI integration:
+Validated against a hosted Panopto tenant (<school>.hosted.panopto.com):
 
   * REST (OAuth2 bearer, password grant) - personal-folder search, folder reads.
   * SOAP (PublicAPI 4.6, legacy AuthenticationInfo) - lookup of LMS-provisioned
     folders by their Canvas external context. Findings that drove this design:
       - LMS-provisioned folders store the Canvas link as an *external context*
-        (`<provider>\\<canvas_course_id>`, e.g. `canvasprod\\12345`), NOT the
-        folder's ExternalId field.
+        (`canvasprod\\<canvas_course_id>`), NOT the folder's ExternalId field.
         So we use GetAllFoldersWithExternalContextByExternalId, which only
         exists in API v4.6 (not 4.2).
       - SOAP rejects OAuth2 bearer tokens (HTTP 403). It authenticates via the
@@ -180,6 +179,77 @@ class PanoptoClient:
             return None
         n = len(r.json().get("Results") or [])
         return f"{cap}+" if n >= cap else n
+
+    def folder_is_empty(self, folder_id):
+        """Cheap emptiness check (asks for a single session). Returns
+        True/False, or None on error. Used to gate course-copy reconciliation
+        so we only ever populate folders that hold no videos at all."""
+        self._get_token()
+        url = f"https://{self.server}/Panopto/api/v1/folders/{folder_id}/sessions"
+        try:
+            r = self._rest("GET", url, params={"pageNumber": 0, "maxResults": 1})
+        except requests.RequestException:
+            return None
+        if r.status_code != 200:
+            return None
+        return len(r.json().get("Results") or []) == 0
+
+    def list_folder_sessions(self, folder_id, cap=1000, page_size=100):
+        """List sessions in a folder as [{'Id':..., 'Name':...}], up to `cap`.
+        Paged. Used to enumerate a source course's videos before copying."""
+        self._get_token()
+        url = f"https://{self.server}/Panopto/api/v1/folders/{folder_id}/sessions"
+        out = []
+        page = 0
+        while len(out) < cap:
+            try:
+                r = self._rest("GET", url,
+                               params={"pageNumber": page, "maxResults": page_size})
+            except requests.RequestException:
+                break
+            if r.status_code != 200:
+                break
+            results = r.json().get("Results") or []
+            if not results:
+                break
+            for s in results:
+                out.append({"Id": s.get("Id"), "Name": s.get("Name")})
+            if len(results) < page_size:
+                break
+            page += 1
+        return out[:cap]
+
+    def copy_session(self, session_id, dest_folder_id, name, copy_type="reference"):
+        """Copy one session into another folder via /sessioncopy. copy_type is
+        'reference' (shares media, keeps captions, no extra storage) or 'full'.
+        Owner is preserved when the site's 'Video Copy Requester is New Owner'
+        setting is False. Returns the new session id. WRITE — gate behind
+        --apply. Raises on HTTP error so the caller can record the failure."""
+        self._get_token()
+        url = f"https://{self.server}/Panopto/api/v1/sessions/{session_id}/sessioncopy"
+        r = self._rest("POST", url, json={
+            "CopyType": copy_type, "Name": name, "FolderId": dest_folder_id})
+        r.raise_for_status()
+        d = r.json() if r.content else {}
+        return d.get("NewSessionId")
+
+    def get_session_creator(self, session_id):
+        """Return a session's creator username (CreatedBy.Username), or None.
+        The folder listing omits CreatedBy, so this is a per-session call. Used
+        for best-effort audit of who created a video before it's copied. Note
+        the creator is often a service/automation account for scheduled or
+        Zoom-imported content, so treat a non-instructor creator as a flag to
+        review, not proof the video isn't the instructor's."""
+        self._get_token()
+        url = f"https://{self.server}/Panopto/api/v1/sessions/{session_id}"
+        try:
+            r = self._rest("GET", url)
+        except requests.RequestException:
+            return None
+        if r.status_code != 200:
+            return None
+        cb = r.json().get("CreatedBy") or {}
+        return cb.get("Username")
 
     # ---------------- SOAP ----------------
     def _soap_client(self, service):

@@ -1,25 +1,22 @@
-# Secrets — NEVER commit
+# Secrets -- never commit
 .env
 
-# Institutional data + run artifacts
+# Runtime
 output/
 *.log
 *.csv
 
-# Cached WSDLs
-*.wsdl
-
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
 .venv/
 venv/
-env/
-.Python
 
-# OS / editor
-.DS_Store
-Thumbs.db
-.idea/
+# Editors / OS
 .vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# One-time patch backups
+*.bak

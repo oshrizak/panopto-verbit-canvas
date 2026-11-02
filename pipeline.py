@@ -2,7 +2,7 @@
 
   1. Enable the Panopto course-nav tool in Canvas where it's hidden.
   2. Look up the provisioned Panopto course folder (by Canvas external context).
-  3. Set Verbit Unlimited as the folder's caption provider (policy below).
+  3. Set the configured caption provider (VERBIT_PROVIDER_ID) on the folder.
   4. Do the same for each instructor's 'My Recordings' folder (Zoom lands here).
 
 Caption policy (accessibility-aware): a folder is changed ONLY if it has no
@@ -25,7 +25,8 @@ from collections import Counter
 from pathlib import Path
 
 import config
-import db_source
+import coursecopy
+import course_source
 import state
 from canvas_client import CanvasClient
 from panopto_client import PanoptoClient
@@ -35,18 +36,24 @@ log = logging.getLogger("pipeline")
 
 
 def run(dry_run=True, limit=None, out_dir=OUT, count_sessions=False,
-        recheck_tabs=False):
+        recheck_tabs=False, course_copy=None):
     out_dir.mkdir(exist_ok=True)
-    log.info("run start | mode=%s limit=%s count_sessions=%s recheck_tabs=%s",
-             "DRY-RUN" if dry_run else "APPLY", limit, count_sessions, recheck_tabs)
+    config.require_caption_provider()
+    if course_copy is None:
+        course_copy = config.COURSE_COPY_RECONCILE
+    log.info("run start | mode=%s limit=%s count_sessions=%s recheck_tabs=%s "
+             "course_copy=%s",
+             "DRY-RUN" if dry_run else "APPLY", limit, count_sessions,
+             recheck_tabs, course_copy)
 
-    courses = db_source.fetch_courses(limit=limit or config.COURSE_LIMIT)
-    log.info("loaded %d courses from DB", len(courses))
+    courses = course_source.fetch_courses(limit=limit or config.COURSE_LIMIT)
+    log.info("loaded %d courses from %s", len(courses), course_source.describe())
     canvas = CanvasClient()
     pan = PanoptoClient()
 
     audit_rows = []
     caption_rows = []        # per-folder caption decisions/actions
+    coursecopy_rows = []     # per-course course-copy reconciliation results
     seen_personal = set()    # process each teacher's My Recordings once
     tally = Counter()
 
@@ -54,6 +61,12 @@ def run(dry_run=True, limit=None, out_dir=OUT, count_sessions=False,
     tab_cache = set() if recheck_tabs else state.load_tab_cache(out_dir)
     log.info("tab cache loaded: %d courses known-enabled%s",
              len(tab_cache), " (ignored: --recheck-tabs)" if recheck_tabs else "")
+
+    # Copy cache: courses already settled for course-copy (folder has content,
+    # was populated by us, or has no source). Skipped on later runs.
+    copy_cache = state.load_copy_cache(out_dir) if course_copy else set()
+    if course_copy:
+        log.info("copy cache loaded: %d courses settled", len(copy_cache))
 
     # Batch-lookup all provisioned course folders once (≈6 calls total), then
     # each course is a free dict lookup instead of a per-course SOAP call.
@@ -122,6 +135,19 @@ def run(dry_run=True, limit=None, out_dir=OUT, count_sessions=False,
                 caption_rows.append(_caption_row(
                     "course", fid, _folder_name(folder),
                     c.canvas_course_id, before, action, after, sessions))
+
+                # Course-copy reconciliation: if this folder is empty, pull the
+                # source course's videos in (safety net for native Course Copy
+                # V2). Skip courses already settled in the copy cache.
+                if course_copy and c.canvas_course_id not in copy_cache:
+                    cc = coursecopy.reconcile_course(
+                        pan, canvas, c.canvas_course_id, fid, dry_run,
+                        c.teacher_logins)
+                    tally[f"copy:{cc['action']}"] += 1
+                    coursecopy_rows.append(_coursecopy_row(
+                        c, fid, _folder_name(folder), cc))
+                    if cc["done"]:
+                        copy_cache.add(c.canvas_course_id)
             else:
                 row["panopto_folder_found"] = "no"   # not provisioned yet
                 tally["folder:not_provisioned"] += 1
@@ -154,11 +180,16 @@ def run(dry_run=True, limit=None, out_dir=OUT, count_sessions=False,
 
     _write_csv(out_dir / "audit_report.csv", audit_rows)
     _write_csv(out_dir / "caption_actions.csv", caption_rows)
+    if course_copy:
+        _write_csv(out_dir / "coursecopy_actions.csv", coursecopy_rows)
 
     # Persist the tab cache (apply-mode only, so dry runs stay side-effect free).
     if not dry_run:
         state.save_tab_cache(out_dir, tab_cache)
         log.info("tab cache saved: %d courses known-enabled", len(tab_cache))
+        if course_copy:
+            state.save_copy_cache(out_dir, copy_cache)
+            log.info("copy cache saved: %d courses settled", len(copy_cache))
 
     # Backfill worklist: provisioned folders that hold existing videos, sorted
     # by video count. Hand this to Panopto to bulk-order Verbit for existing
@@ -171,16 +202,79 @@ def run(dry_run=True, limit=None, out_dir=OUT, count_sessions=False,
         backfill_videos = sum(_vcount(r.get("existing_videos")) for r in backfill)
         _write_csv(out_dir / "backfill_worklist.csv", backfill)
 
+    copy_sessions_copied = sum(_vcount(r.get("sessions_copied")) for r in coursecopy_rows)
     summary = dict(sorted(tally.items()))
     log.info("run complete | %s", summary)
     return {
         "courses": len(courses),
         "audit_csv": str(out_dir / "audit_report.csv"),
         "caption_csv": str(out_dir / "caption_actions.csv"),
+        "coursecopy_csv": str(out_dir / "coursecopy_actions.csv") if course_copy else None,
         "backfill_csv": str(out_dir / "backfill_worklist.csv") if count_sessions else None,
         "folders_considered": len(caption_rows),
+        "coursecopy_folders": len(coursecopy_rows),
+        "coursecopy_videos_copied": copy_sessions_copied,
         "backfill_folders": len(backfill),
         "backfill_videos": backfill_videos,
+        "summary": summary,
+        "dry_run": dry_run,
+        "generated": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def run_reconcile(dry_run=True, limit=None, out_dir=OUT, term_scope="past"):
+    """One-time historical course-copy backfill.
+
+    Runs ONLY course-copy reconciliation (no Canvas tab or caption changes)
+    over a term scope — default past terms — to populate empty folders that
+    were course-copied but never received their source's videos. Safe to
+    re-run: the empty-folder gate prevents duplicates, so no persistent cache
+    is used here.
+    """
+    out_dir.mkdir(exist_ok=True)
+    log.info("history reconcile start | mode=%s scope=%s limit=%s",
+             "DRY-RUN" if dry_run else "APPLY", term_scope, limit)
+    courses = course_source.fetch_courses(limit=limit, term_scope=term_scope)
+    log.info("loaded %d %s-term courses from %s", len(courses), term_scope,
+             course_source.describe())
+    canvas = CanvasClient()
+    pan = PanoptoClient()
+
+    course_index = pan.build_course_folder_index([c.canvas_course_id for c in courses])
+    log.info("course-folder index built: %d provisioned folders", len(course_index))
+
+    rows = []
+    tally = Counter()
+    total = len(courses)
+    for n, c in enumerate(courses, 1):
+        if n % 250 == 0:
+            log.info("progress: %d/%d courses", n, total)
+        folder = course_index.get(c.canvas_course_id)
+        if not folder:
+            tally["folder:not_provisioned"] += 1
+            continue
+        fid = _folder_id(folder)
+        try:
+            cc = coursecopy.reconcile_course(
+                pan, canvas, c.canvas_course_id, fid, dry_run, c.teacher_logins)
+        except Exception as e:  # noqa: BLE001 - keep the sweep going
+            log.warning("history reconcile %s: %s", c.canvas_course_id, e)
+            tally["copy:error"] += 1
+            continue
+        tally[f"copy:{cc['action']}"] += 1
+        rows.append(_coursecopy_row(c, fid, _folder_name(folder), cc))
+
+    _write_csv(out_dir / "coursecopy_history.csv", rows)
+    copied = sum(_vcount(r.get("sessions_copied")) for r in rows)
+    summary = dict(sorted(tally.items()))
+    log.info("history reconcile complete | %s", summary)
+    return {
+        "term_scope": term_scope,
+        "courses": len(courses),
+        "provisioned": len(course_index),
+        "coursecopy_history_csv": str(out_dir / "coursecopy_history.csv"),
+        "folders_checked": len(rows),
+        "videos_copied": copied,
         "summary": summary,
         "dry_run": dry_run,
         "generated": dt.datetime.now().isoformat(timespec="seconds"),
@@ -227,6 +321,28 @@ def _caption_row(ftype, fid, fname, owner, before, action, after, sessions=""):
         "action": action,
         "provider_after": after,
         "existing_videos": sessions,
+    }
+
+
+def _coursecopy_row(course, dest_folder_id, dest_folder_name, cc):
+    return {
+        "canvas_course_id": course.canvas_course_id,
+        "sis_course_id": course.sis_course_id,
+        "long_name": course.long_name,
+        "term_name": course.term_name,
+        "dest_teachers": "; ".join(course.teacher_logins),
+        "dest_folder_id": dest_folder_id,
+        "dest_folder_name": dest_folder_name,
+        "action": cc.get("action"),
+        "source_course_id": cc.get("source_course_id"),
+        "source_folder_id": cc.get("source_folder_id"),
+        "source_teachers": cc.get("source_teachers"),
+        "sessions_in_source": cc.get("sessions_in_source"),
+        "sessions_copied": cc.get("sessions_copied"),
+        "distinct_creators": cc.get("distinct_creators"),
+        "videos_creator_other": cc.get("videos_creator_other"),
+        "errors": cc.get("errors"),
+        "detail": cc.get("detail"),
     }
 
 

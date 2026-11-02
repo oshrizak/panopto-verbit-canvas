@@ -31,44 +31,16 @@ import asyncio
 import logging
 import time
 
-import pymysql
 import requests
 
 import config
+from course_source import fetch_courses_with_teacher
 from panopto_client import PanoptoClient
 from logsetup import setup_logging
 
 log = logging.getLogger("pipeline")
 
 LAUNCH_SETTLE_MS = 1500   # brief settle after load; Phase 2 verifies separately
-
-TEACHER_QUERY = """
-SELECT c.canvas_course_id,
-       MIN(u.canvas_user_id) AS teacher_user_id,
-       MIN(u.full_name)      AS teacher
-FROM prov_courses c
-JOIN prov_terms tm ON c.term_id = tm.term_id
-JOIN prov_enrollments e ON e.canvas_course_id = c.canvas_course_id AND e.role = 'teacher'
-JOIN prov_users u ON e.canvas_user_id = u.canvas_user_id
-WHERE CAST(tm.end_date AS DATE) >= CURDATE()
-  AND c.status <> 'deleted'
-  AND u.canvas_user_id IS NOT NULL
-GROUP BY c.canvas_course_id
-"""
-
-
-def fetch_courses_with_teacher():
-    conn = pymysql.connect(
-        host=config.DB_HOST, port=config.DB_PORT, user=config.DB_USER,
-        password=config.DB_PASSWORD, database=config.DB_NAME,
-        cursorclass=pymysql.cursors.DictCursor)
-    try:
-        with conn.cursor() as cur:
-            cur.execute(TEACHER_QUERY)
-            return cur.fetchall()
-    finally:
-        conn.close()
-
 
 def sessionless_launch_url(course_id, user_id, retries=3):
     """Canvas sessionless launch URL for the Panopto tool, acting as the
@@ -89,12 +61,30 @@ def sessionless_launch_url(course_id, user_id, retries=3):
     return r.json()["url"]
 
 
+def self_launch_url(course_id, retries=3):
+    """Launch URL for the token owner (no as_user_id). Canvas refuses act-as
+    when the target's permissions aren't a subset of the caller's, so courses
+    whose only instructors are admins can never provision via masquerade --
+    a root-admin token can still launch as itself."""
+    url = f"{config.CANVAS_BASE_URL}/api/v1/courses/{course_id}/external_tools/sessionless_launch"
+    headers = {"Authorization": f"Bearer {config.CANVAS_API_TOKEN}"}
+    params = {"id": config.PANOPTO_LTI_TOOL_ID}
+    for attempt in range(retries):
+        r = requests.get(url, headers=headers, params=params, timeout=30)
+        if r.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+            time.sleep(2 ** attempt)
+            continue
+        break
+    r.raise_for_status()
+    return r.json()["url"]
+
+
 def _folder_id(folder):
     return getattr(folder, "Id", None) or (folder.get("Id") if isinstance(folder, dict) else None)
 
 
 # ---------------- Phase 1: parallel browser launches ----------------
-async def _launch_all(todo, headless, workers):
+async def _launch_all(todo, headless, workers, no_self_fallback=False):
     from playwright.async_api import async_playwright
 
     sem = asyncio.Semaphore(workers)
@@ -107,20 +97,47 @@ async def _launch_all(todo, headless, workers):
 
         async def one(row):
             cid = str(row["canvas_course_id"])
-            uid = row["teacher_user_id"]
+            # Every teacher on the course, lowest id first. Canvas refuses
+            # act-as for users who outrank the token (admins/designers), so a
+            # 403 on one instructor must not condemn the course -- try the next.
+            uids = [u.strip() for u in str(row.get("teacher_ids")
+                    or row.get("teacher_user_id") or "").split(",") if u.strip()]
             async with sem:
                 err = None
-                try:
-                    url = await asyncio.to_thread(sessionless_launch_url, cid, uid)
-                    ctx = await browser.new_context()
+                for i, uid in enumerate(uids):
                     try:
-                        page = await ctx.new_page()
-                        await page.goto(url, wait_until="load", timeout=60000)
-                        await page.wait_for_timeout(LAUNCH_SETTLE_MS)
-                    finally:
-                        await ctx.close()
-                except Exception as e:  # noqa: BLE001
-                    err = str(e)
+                        url = await asyncio.to_thread(sessionless_launch_url, cid, uid)
+                        ctx = await browser.new_context()
+                        try:
+                            page = await ctx.new_page()
+                            await page.goto(url, wait_until="load", timeout=60000)
+                            await page.wait_for_timeout(LAUNCH_SETTLE_MS)
+                        finally:
+                            await ctx.close()
+                        err = None
+                        if i:
+                            log.info("launch %s: succeeded on teacher %s "
+                                     "(after %d refused)", cid, uid, i)
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        err = str(e)
+                        continue
+                if err and not no_self_fallback:
+                    # every instructor refused -> launch as the token owner
+                    try:
+                        url = await asyncio.to_thread(self_launch_url, cid)
+                        ctx = await browser.new_context()
+                        try:
+                            page = await ctx.new_page()
+                            await page.goto(url, wait_until="load", timeout=60000)
+                            await page.wait_for_timeout(LAUNCH_SETTLE_MS)
+                        finally:
+                            await ctx.close()
+                        err = None
+                        log.info("launch %s: provisioned as token owner "
+                                 "(all %d instructor(s) refused)", cid, len(uids))
+                    except Exception as e:  # noqa: BLE001
+                        err = str(e)
                 results[cid] = err
                 done["n"] += 1
                 if done["n"] % 50 == 0:
@@ -133,7 +150,12 @@ async def _launch_all(todo, headless, workers):
     return results
 
 
-def run(limit=None, only_course=None, headless=True, set_verbit=True, workers=6):
+def run(limit=None, only_course=None, headless=True, set_verbit=True, workers=6,
+        no_self_fallback=False):
+    if set_verbit:
+        config.require_caption_provider()
+    if not config.PANOPTO_LTI_TOOL_ID:
+        raise RuntimeError("PANOPTO_LTI_TOOL_ID is not set in .env (python discover.py prints it).")
     pan = PanoptoClient()
     rows = fetch_courses_with_teacher()
     if only_course:
@@ -149,7 +171,8 @@ def run(limit=None, only_course=None, headless=True, set_verbit=True, workers=6)
 
     # PHASE 1 — parallel launches
     t0 = time.time()
-    launch_results = asyncio.run(_launch_all(todo, headless, workers)) if todo else {}
+    launch_results = asyncio.run(_launch_all(todo, headless, workers,
+                                            no_self_fallback)) if todo else {}
     log.info("phase 1 (launches) done in %.0fs", time.time() - t0)
 
     # PHASE 2 — confirm provisioning + set Verbit (serial, rate-limited)
@@ -186,13 +209,17 @@ def main():
     ap.add_argument("--workers", type=int, default=6, help="Concurrent browser launches (default 6).")
     ap.add_argument("--headed", action="store_true", help="Show the browser (debug/validation).")
     ap.add_argument("--no-verbit", action="store_true", help="Provision only; don't set Verbit.")
+    ap.add_argument("--no-self-fallback", action="store_true",
+                    help="Don't fall back to launching as the token owner when all "
+                         "instructors refuse act-as.")
     args = ap.parse_args()
 
     _, logfile = setup_logging(__import__("pipeline").OUT)
     # a single course is easier to watch un-parallelized
     workers = 1 if args.course else args.workers
     summary = run(limit=args.limit, only_course=args.course, headless=not args.headed,
-                  set_verbit=not args.no_verbit, workers=workers)
+                  set_verbit=not args.no_verbit, workers=workers,
+                  no_self_fallback=args.no_self_fallback)
     print(summary)
     print(f"Log: {logfile}")
 
